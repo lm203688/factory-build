@@ -1,0 +1,107 @@
+name: shots
+
+on:
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: "app slug"
+        required: true
+      device:
+        description: "simulator name prefix, e.g. iPad Pro 13 or iPhone 16 Pro Max"
+        default: "iPad Pro 13"
+
+jobs:
+  capture:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Clone private source with deploy key
+        env:
+          SRC_DEPLOY_KEY_B64: ${{ secrets.SRC_DEPLOY_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s' "$SRC_DEPLOY_KEY_B64" | base64 --decode > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          git clone --depth 1 git@github.com:lm203688/factory-ci.git src
+          ls src/apps | head -20
+
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          for app in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -Vr); do
+            [ -d "$app/Contents/Developer" ] && { sudo xcode-select -s "$app/Contents/Developer"; break; }
+          done
+          xcodebuild -version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install JS deps
+        working-directory: src/apps/${{ inputs.slug }}
+        run: npm install --no-audit --no-fund
+
+      - name: Inject screenshot tour
+        run: python3 src/scripts/shot_tour.py src/apps/${{ inputs.slug }}
+
+      - name: Prebuild
+        working-directory: src/apps/${{ inputs.slug }}
+        run: npx expo prebuild --platform ios --clean --non-interactive
+
+      - name: Pod install
+        working-directory: src/apps/${{ inputs.slug }}/ios
+        run: pod install --repo-update
+
+      - name: Build, boot, capture
+        working-directory: src/apps/${{ inputs.slug }}
+        env:
+          DEVPREF: ${{ inputs.device }}
+        run: |
+          set -o pipefail
+          cd ios
+          WS=$(find . -maxdepth 1 -name "*.xcworkspace" | head -1)
+          SCHEME=$(basename "$WS" .xcworkspace)
+          xcodebuild build -workspace "$WS" -scheme "$SCHEME" \
+            -configuration Release -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO 2>&1 | tail -30
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphonesimulator" -maxdepth 1 -name "*.app" | head -1)
+          BUNDLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          echo "app=$APP bundle=$BUNDLE"
+          cd ..
+          xcrun simctl list devices available --json > /tmp/devs.json
+          DEV=$(python3 - <<'PY'
+          import json, os
+          pref = os.environ["DEVPREF"]
+          data = json.load(open("/tmp/devs.json"))["devices"]
+          names = [x["name"] for v in data.values() for x in v]
+          hits = [n for n in names if n.startswith(pref)]
+          print(hits[0] if hits else "")
+          PY
+          )
+          echo "dev=$DEV"
+          if [ -z "$DEV" ]; then xcrun simctl list devices available | head -40; exit 1; fi
+          xcrun simctl boot "$DEV" || true
+          xcrun simctl bootstatus "$DEV" -b || true
+          xcrun simctl status_bar "$DEV" override --time "9:41" --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4 || true
+          OUT="$RUNNER_TEMP/shots"
+          mkdir -p "$OUT"
+          xcrun simctl uninstall "$DEV" "$BUNDLE" || true
+          xcrun simctl install "$DEV" "$APP"
+          xcrun simctl launch --terminate-running-process "$DEV" "$BUNDLE"
+          for i in $(seq 1 44); do
+            xcrun simctl io "$DEV" screenshot "$OUT/f$(printf "%02d" $i).png" >/dev/null 2>&1 || true
+            sleep 3
+          done
+          ls -1 "$OUT" | wc -l
+          sips -g pixelWidth -g pixelHeight "$OUT"/f01.png || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ inputs.slug }}
+          path: ${{ runner.temp }}/shots/*.png
+          if-no-files-found: warn
+          retention-days: 14
