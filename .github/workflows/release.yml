@@ -58,6 +58,20 @@ jobs:
         working-directory: src/apps/${{ inputs.slug }}/ios
         run: pod install --repo-update
 
+      - name: Raise Pods deployment target to 15.0
+        working-directory: src/apps/${{ inputs.slug }}/ios
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path('Pods/Pods.xcodeproj/project.pbxproj')
+          txt = p.read_text()
+          def bump(m):
+              return 'IPHONEOS_DEPLOYMENT_TARGET = 15.0;' if float(m.group(1)) < 15.0 else m.group(0)
+          p.write_text(re.sub(r'IPHONEOS_DEPLOYMENT_TARGET = ([0-9.]+);', bump, txt))
+          print('pods deployment target normalised to >= 15.0')
+          PY
+
       - name: Archive
         working-directory: src/apps/${{ inputs.slug }}
         env:
