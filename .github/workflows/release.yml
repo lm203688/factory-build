@@ -58,6 +58,27 @@ jobs:
         working-directory: src/apps/${{ inputs.slug }}/ios
         run: pod install --repo-update
 
+      - name: Assert native AI modules in Podfile.lock
+        working-directory: src/apps/${{ inputs.slug }}/ios
+        run: |
+          set -euo pipefail
+          if ! grep -q "AiosShared" Podfile.lock; then
+            echo "::error::AiosShared 未进 Podfile.lock —— modules/aios-shared/ios 没被 autolinking 找到，小组件永远拿不到数据"
+            exit 1
+          fi
+          if ! grep -q "AppleFM " Podfile.lock; then
+            echo "::error::AppleFM 未进 Podfile.lock —— applemf 原生桥缺失，Foundation Models 不可用"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import pathlib, re
+          txt = pathlib.Path('Podfile.lock').read_text()
+          pods = re.findall(r'^\s+- ([A-Za-z0-9_.-]+) ', txt, re.M)
+          native = [p for p in pods if p in ('AiosShared', 'AppleFM')]
+          print('native modules in lock:', native)
+          print('total pod entries:', len(pods))
+          PY
+
       - name: Raise Pods deployment target to 15.0
         working-directory: src/apps/${{ inputs.slug }}/ios
         run: |
