@@ -126,8 +126,23 @@ jobs:
               if udid:
                   break
           if not udid:
-              print("::warning::no iOS simulator runtime on this runner, skip launch smoke test")
-              sys.exit(0)
+              print("::warning::no iOS simulator runtime on this runner; attempting a one-time download")
+              dl = subprocess.run("xcodebuild -downloadPlatform iOS -quiet", shell=True,
+                  capture_output=True, text=True, timeout=1500)
+              print(dl.stdout[-800:], dl.stderr[-800:])
+              dev = json.loads(sh("xcrun simctl list devices available -j") or "{}")
+              for runtime, devs in dev.get("devices", {}).items():
+                  if "iOS" not in runtime:
+                      continue
+                  for d in devs:
+                      if d.get("name", "").startswith("iPhone") and d.get("isAvailable"):
+                          udid = d["udid"]
+                          break
+                  if udid:
+                      break
+          if not udid:
+              print("::error::no iOS simulator runtime available; refusing to ship an unsmoke-tested build")
+              sys.exit(1)
           print("simulator:", udid)
           sh(f"xcrun simctl boot {udid} || true")
           subprocess.run(f"xcrun simctl bootstatus {udid} -b", shell=True, capture_output=True, text=True)
