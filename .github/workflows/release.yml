@@ -93,6 +93,68 @@ jobs:
           print('pods deployment target normalised to >= 15.0')
           PY
 
+      - name: Simulator build (Release, no signing)
+        working-directory: src/apps/${{ inputs.slug }}
+        run: |
+          set -euo pipefail
+          WS=$(find ios -maxdepth 1 -name "*.xcworkspace" | head -1)
+          SCHEME=$(basename "$WS" .xcworkspace)
+          echo "workspace=$WS scheme=$SCHEME"
+          xcodebuild -workspace "$WS" -scheme "$SCHEME" -configuration Release \
+            -sdk iphonesimulator -derivedDataPath build/sim \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO | tail -30
+
+      - name: Simulator launch smoke test
+        working-directory: src/apps/${{ inputs.slug }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, subprocess, sys, time
+
+          def sh(cmd):
+              return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout
+
+          dev = json.loads(sh("xcrun simctl list devices available -j") or "{}")
+          udid = None
+          for runtime, devs in dev.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("name", "").startswith("iPhone") and d.get("isAvailable"):
+                      udid = d["udid"]
+                      break
+              if udid:
+                  break
+          if not udid:
+              print("::warning::no iOS simulator runtime on this runner, skip launch smoke test")
+              sys.exit(0)
+          print("simulator:", udid)
+          sh(f"xcrun simctl boot {udid} || true")
+          subprocess.run(f"xcrun simctl bootstatus {udid} -b", shell=True, capture_output=True, text=True)
+
+          apps = glob.glob("build/sim/Build/Products/Release-iphonesimulator/*.app")
+          if not apps:
+              print("::error::simulator build produced no .app bundle")
+              sys.exit(1)
+          app = apps[0]
+          cfg = json.load(open("app.json"))
+          bundle = (cfg.get("ios") or {}).get("bundleIdentifier") or ((cfg.get("expo") or {}).get("ios") or {}).get("bundleIdentifier")
+          print("app:", app, "bundle:", bundle)
+          sh(f"xcrun simctl install {udid} '{app}'")
+          out = subprocess.run(f"xcrun simctl launch {udid} {bundle}", shell=True, capture_output=True, text=True)
+          print("launch rc:", out.returncode, out.stdout.strip(), out.stderr.strip())
+          time.sleep(15)
+          alive = sh(f"xcrun simctl spawn {udid} launchctl list | grep {bundle}").strip()
+          if alive:
+              print("SMOKE PASS: app still running 15s after launch")
+              sys.exit(0)
+          print("::error::app died within 15s of launch (launch crash)")
+          tail = sh(f"xcrun simctl spawn {udid} log show --last 3m --predicate 'eventMessage CONTAINS \"{bundle}\" OR eventMessage CONTAINS \"EXC_\"'").strip()[-4000:]
+          print("---- device log tail ----")
+          print(tail)
+          sys.exit(1)
+          PY
+
       - name: Archive
         working-directory: src/apps/${{ inputs.slug }}
         env:
